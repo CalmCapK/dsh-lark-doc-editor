@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_DIR = path.resolve(__dirname, '..');
-const FAKE_SCRIPT = path.join(__dirname, 'fake-lark.mjs');
+const FAKE_SCRIPT = path.join(__dirname, '..', 'scripts', 'fake-lark.mjs');
 
 function setupEnv() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lde-host-'));
