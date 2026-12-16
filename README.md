@@ -42,7 +42,11 @@ github:CalmCapK/dsh-lark-doc-editor
 dsh plugin --profile desktop add github:CalmCapK/dsh-lark-doc-editor
 ```
 
-### 方式二：本地克隆后链接
+### 方式二：下载发布包
+
+在 [Releases](https://github.com/CalmCapK/dsh-lark-doc-editor/releases) 下载 `dsh-lark-doc-editor-2.0.0.tgz`，解压后按下面「方式三」或插件管理器从本地目录安装。
+
+### 方式三：本地克隆后链接
 
 ```sh
 git clone https://github.com/CalmCapK/dsh-lark-doc-editor.git
@@ -53,7 +57,7 @@ npm run build          # 仓库已带预构建的 lib/client.js，通常不需�
 dsh plugin --profile desktop add link:/绝对路径/dsh-lark-doc-editor
 ```
 
-### 方式三：手动挂到 DSH profile
+### 方式四：手动挂到 DSH profile
 
 1. 把本仓库放到任意目录（下称 `<plugin-dir>`）。
 2. 在 DSH profile（默认 `~/.dsh/profiles/desktop`）的 `package.json` 中：
