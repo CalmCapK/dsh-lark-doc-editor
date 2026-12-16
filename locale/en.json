@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Feishu doc manager",
+    "description": "Manage a library of Feishu doc links, edit WYSIWYG with text/background colors, to-dos, tables and callouts, save drafts and versions; the model rewrites local drafts only via lark_doc (never touching Feishu), and you sync to Feishu manually."
+  }
+}

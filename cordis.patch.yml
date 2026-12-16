@@ -1,0 +1,10 @@
+# dsh-lark-doc-editor — DSH bundle patch
+#
+# Inserts the plugin row into the profile composition. The Host half
+# (lib/index.js) mounts an HTTP API that bridges to the globally installed
+# lark-cli (docs +fetch / docs +update), so the Client panel can browse and
+# edit Feishu cloud documents and sync changes back.
+- insert:
+    - id: dsh-lark-doc-editor
+      name: 'dsh-lark-doc-editor'
+      config: {}

@@ -1,0 +1,71 @@
+{
+  "name": "dsh-lark-doc-editor",
+  "version": "2.0.0",
+  "description": "Feishu/Lark cloud document workbench for DeepSeek Harness: folder library, WYSIWYG rich-text editing (ProseMirror/TipTap) with text colors and backgrounds, drafts and versions, a DocxXML mirror with a lightweight lark_doc tool so the model edits local drafts only, and conflict-guarded manual sync back to Feishu.",
+  "license": "MIT",
+  "type": "module",
+  "main": "./lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "lib",
+    "src",
+    "locale",
+    "docs",
+    "cordis.patch.yml",
+    "icon.svg"
+  ],
+  "keywords": [
+    "deepseek",
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "feishu",
+    "lark",
+    "docx",
+    "document",
+    "editor",
+    "wysiwyg"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
+    }
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/CalmCapK/dsh-lark-doc-editor.git"
+  },
+  "homepage": "https://github.com/CalmCapK/dsh-lark-doc-editor#readme",
+  "bugs": {
+    "url": "https://github.com/CalmCapK/dsh-lark-doc-editor/issues"
+  },
+  "devDependencies": {
+    "@tiptap/core": "3.35.2",
+    "@tiptap/extension-code-block": "3.35.2",
+    "@tiptap/extension-link": "3.35.2",
+    "@tiptap/extension-table": "3.35.2",
+    "@tiptap/pm": "3.35.2",
+    "@tiptap/starter-kit": "3.35.2",
+    "esbuild-wasm": "0.28.2"
+  }
+}
