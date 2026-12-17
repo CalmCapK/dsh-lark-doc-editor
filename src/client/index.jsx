@@ -24,6 +24,7 @@ import { LDE_CSS } from './styles.js';
 import { buildExtensions, createEmptyCallout, tableContextAtSelection, selectWholeTable } from './tiptap.js';
 import { parseDocx, serializeDocx, docToPlainText, countRawBlocks, FEI_TEXT_COLOR_NAMES, FEI_BG_COLOR_NAMES, feiColorHex, feiBgHex } from '../shared/docx.js';
 import { docJsonToMarkdown, buildQuotePayload } from '../shared/markdown.js';
+import { parseSheetSnapshot, usedBounds, sliceSheetRows, rangeA1, sheetRangeToMarkdown, sheetSnapshotToMarkdown, colToLetter } from '../shared/sheet.js';
 import { resizeTableNode, createTableNode, tableSize, insertTableRows, insertTableCols, deleteTableRow, deleteTableCol } from '../shared/table.js';
 
 const TAB_KEY = 'dsh-lark-doc-editor/doc';
@@ -164,6 +165,44 @@ function fmtTime(iso) {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+function fmtRelative(iso) {
+  if (!iso) return '';
+  const t = new Date(iso).getTime();
+  if (!Number.isFinite(t)) return '';
+  const diff = Date.now() - t;
+  if (diff < 0) return fmtTime(iso).slice(0, 10);
+  if (diff < 60 * 1000) return '刚刚';
+  if (diff < 3600 * 1000) return `${Math.floor(diff / 60000)} 分钟前`;
+  if (diff < 24 * 3600 * 1000) return `${Math.floor(diff / 3600000)} 小时前`;
+  if (diff < 48 * 3600 * 1000) return '昨天';
+  if (diff < 30 * 24 * 3600 * 1000) return `${Math.floor(diff / (24 * 3600 * 1000))} 天前`;
+  return fmtTime(iso).slice(0, 10);
+}
+
+const DOC_KIND_LABELS = {
+  docx: '文档',
+  wiki: '知识库文档',
+  sheet: '表格',
+  bitable: '多维表格',
+  mindnote: '思维笔记',
+  slides: '幻灯片',
+  file: '文件',
+  folder: '文件夹',
+  shortcut: '快捷方式',
+  catalog: '目录',
+  other: '其他',
+};
+function kindLabel(kind) {
+  return DOC_KIND_LABELS[String(kind || '').toLowerCase()] || '其他';
+}
+
+function WikiIcon() {
+  return <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true" style={{ flex: '0 0 13px' }}>
+    <path d="M3 2.5h7.5L13 5v8.5H3z" fill="none" stroke="currentColor" strokeWidth="1.2" />
+    <path d="M5.3 7.8h5.4M5.3 10.2h3.6" fill="none" stroke="currentColor" strokeWidth="1.1" />
+  </svg>;
+}
+
 /* ------------------------------------------------------------------ */
 /* Stable editor + preview mounts (module level, memoized)              */
 /* ------------------------------------------------------------------ */
@@ -254,6 +293,147 @@ function findConvBody(root) {
 /* DocPanel (workbench)                                                */
 /* ------------------------------------------------------------------ */
 
+/* Read-only spreadsheet preview (sheet nodes): sub-sheet tabs, drag cell
+   range selection, floating "＋引用" bubble. Editing happens in the CSV
+   mirror files; the host watches them and pushes new drafts via SSE. */
+const SheetPreview = React.memo(function SheetPreview({ content, docKey, mirrorPath, rev, onQuoteSelection, onSelectionChange }) {
+  const snap = React.useMemo(() => parseSheetSnapshot(content || ''), [content]);
+  const sheets = snap.sheets;
+  const [sheetIdx, setSheetIdx] = React.useState(0);
+  const [sel, setSel] = React.useState(null);        // { r0, c0, r1, c1 } (0-based, inclusive)
+  const [bubble, setBubble] = React.useState(null);  // { x, y } relative to wrapper
+  const wrapRef = React.useRef(null);
+  const dragRef = React.useRef(null);
+  const activeIdx = Math.min(sheetIdx, Math.max(0, sheets.length - 1));
+  const sheet = sheets[activeIdx] || null;
+
+  React.useEffect(() => {
+    setSheetIdx((i) => Math.min(i, Math.max(0, sheets.length - 1)));
+  }, [sheets.length]);
+  React.useEffect(() => {
+    setSel(null);
+    setBubble(null);
+  }, [docKey, rev, activeIdx]);
+
+  const bounds = sheet ? usedBounds(sheet.rows) : { maxR: -1, maxC: -1 };
+  const rowCount = bounds.maxR + 1;
+  const colCount = bounds.maxC + 1;
+
+  const buildPayload = (rect) => {
+    if (!sheet || !rect) return null;
+    const range = rangeA1(rect.r0, rect.c0, rect.r1, rect.c1);
+    const rows = sliceSheetRows(sheet.rows, rect.r0, rect.c0, rect.r1, rect.c1);
+    return { sheetTitle: sheet.title, sheetId: sheet.sheetId, range, rows };
+  };
+
+  React.useEffect(() => {
+    if (!sheet || !sel) { onSelectionChange?.(null); return; }
+    const rect = { r0: Math.min(sel.r0, sel.r1), r1: Math.max(sel.r0, sel.r1), c0: Math.min(sel.c0, sel.c1), c1: Math.max(sel.c0, sel.c1) };
+    onSelectionChange?.(buildPayload(rect));
+  }, [sel, sheet, content]);
+
+  React.useEffect(() => {
+    const up = (event) => {
+      if (!dragRef.current) return;
+      dragRef.current = null;
+      const wrap = wrapRef.current;
+      if (!wrap || !event) return;
+      const rect = wrap.getBoundingClientRect();
+      setBubble({
+        x: Math.max(8, Math.min(event.clientX - rect.left + 8, Math.max(8, rect.width - 150))),
+        y: Math.max(4, event.clientY - rect.top - 34),
+      });
+    };
+    window.addEventListener?.('mouseup', up);
+    return () => window.removeEventListener?.('mouseup', up);
+  }, []);
+
+  const cellDown = (r, c) => (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    dragRef.current = { r, c };
+    setSel({ r0: r, c0: c, r1: r, c1: c });
+    setBubble(null);
+  };
+  const cellEnter = (r, c) => () => {
+    if (!dragRef.current) return;
+    const start = dragRef.current;
+    setSel({ r0: start.r, c0: start.c, r1: r, c1: c });
+  };
+  const inSel = (r, c) => {
+    if (!sel) return false;
+    const r0 = Math.min(sel.r0, sel.r1); const r1 = Math.max(sel.r0, sel.r1);
+    const c0 = Math.min(sel.c0, sel.c1); const c1 = Math.max(sel.c0, sel.c1);
+    return r >= r0 && r <= r1 && c >= c0 && c <= c1;
+  };
+  const quoteNow = () => {
+    if (!sel) return;
+    const rect = { r0: Math.min(sel.r0, sel.r1), r1: Math.max(sel.r0, sel.r1), c0: Math.min(sel.c0, sel.c1), c1: Math.max(sel.c0, sel.c1) };
+    const payload = buildPayload(rect);
+    if (payload) onQuoteSelection?.(payload);
+  };
+
+  if (!sheet) {
+    return <div className="lde-empty"><h3>电子表格为空</h3><p>没有可显示的子表，请点「从飞书加载」重新读取。</p></div>;
+  }
+
+  return (
+    <div className="lde-sheet" ref={wrapRef}>
+      <div className="lde-sheet-bar">
+        <div className="lde-sheet-tabs">
+          {sheets.map((s, i) => (
+            <button key={s.sheetId || i} className={`lde-sheet-tab${i === activeIdx ? ' on' : ''}`} onClick={() => setSheetIdx(i)}>
+              {s.title}{s.hidden ? '（隐藏）' : ''}
+            </button>
+          ))}
+        </div>
+        <span className="lde-sheet-note">只读预览 · 编辑镜像 CSV 后自动刷新</span>
+      </div>
+      {sel && bubble && (
+        <button className="lde-sheet-bubble" style={{ left: bubble.x, top: bubble.y }} onMouseDown={(e) => e.preventDefault()} onClick={quoteNow}>
+          ＋引用 {rangeA1(Math.min(sel.r0, sel.r1), Math.min(sel.c0, sel.c1), Math.max(sel.r0, sel.r1), Math.max(sel.c0, sel.c1))}
+        </button>
+      )}
+      <div className="lde-sheet-gridwrap">
+        {rowCount <= 0 || colCount <= 0 ? (
+          <div className="lde-sheet-empty">该子表暂无内容（可在 CSV 镜像里补充后同步）。</div>
+        ) : (
+          <table className="lde-sheet-grid">
+            <thead>
+              <tr>
+                <th className="lde-sheet-corner"></th>
+                {Array.from({ length: colCount }, (_, c) => <th key={c}>{colToLetter(c)}</th>)}
+              </tr>
+            </thead>
+            <tbody>
+              {Array.from({ length: rowCount }, (_, r) => (
+                <tr key={r}>
+                  <th className="lde-sheet-rowhead">{r + 1}</th>
+                  {Array.from({ length: colCount }, (_, c) => (
+                    <td
+                      key={c}
+                      data-r={r}
+                      data-c={c}
+                      className={inSel(r, c) ? 'sel' : ''}
+                      onMouseDown={cellDown(r, c)}
+                      onMouseEnter={cellEnter(r, c)}
+                    >
+                      {String(sheet.rows?.[r]?.[c] ?? '')}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </div>
+      <div className="lde-sheet-path">
+        CSV 镜像：{mirrorPath || '（未生成）'}　拖选单元格可「＋引用」；改动 CSV 后自动刷新预览并生成草稿版本，不自动写飞书。
+      </div>
+    </div>
+  );
+});
+
 function DocPanel({ overlay = false }) {
   const [nodes, setNodes] = React.useState([]);
   const [docId, setDocId] = React.useState(null);
@@ -271,6 +451,8 @@ function DocPanel({ overlay = false }) {
   const [editorReady, setEditorReady] = React.useState(false);
   const [contentRev, setContentRev] = React.useState(0);   // bumps on adoptContent so preview re-renders on doc switch
   const [settings, setSettings] = React.useState({ mirrorRoot: '' });
+  const [sheetSel, setSheetSel] = React.useState(null);     // current table cell range selection (for 引用所选)
+  const handleSheetSelection = React.useCallback((payload) => setSheetSel(payload), []);
 
   const editorRef = React.useRef(null);
   const dirtyRef = React.useRef(false);
@@ -327,6 +509,14 @@ function DocPanel({ overlay = false }) {
     if (incoming === loadedXmlRef.current) {
       setDoc(dataDoc);
       return 'same';
+    }
+    if (dataDoc.format === 'sheet') {
+      // CSV mirror changes become local drafts; refresh the read-only preview live.
+      setDoc(dataDoc);
+      setTitle(dataDoc.title || dataDoc.docTitle || '');
+      adoptSheetContent(incoming);
+      if (source === 'model') show('success', 'CSV 镜像已更新：预览已刷新并生成草稿版本（未同步飞书），确认后点「同步到飞书」');
+      return 'updated';
     }
     if (dirtyRef.current) {
       // Do not re-prompt for the same incoming content (e.g. user chose "保留我的编辑" and polling keeps seeing it).
@@ -474,6 +664,23 @@ function DocPanel({ overlay = false }) {
     if (quoteRef.current) quoteRef.current.style.display = 'none';
   };
 
+  // Sheet docs hold a JSON snapshot (not DocxXML): never parse them as DocxXML
+  // and drop the rich-text editor while a spreadsheet is open.
+  const adoptSheetContent = (content) => {
+    const next = content || '';
+    lastXmlRef.current = next;
+    loadedXmlRef.current = next;
+    promptedContentRef.current = '';
+    destroyEditor();
+    setDirty(false);
+    dirtyRef.current = false;
+    setConfirmSync(false);
+    setSheetSel(null);
+    setContentRev((n) => n + 1);
+    quoteTextRef.current = '';
+    if (quoteRef.current) quoteRef.current.style.display = 'none';
+  };
+
   /* ---- document ---- */
   const loadDoc = async (id, silent) => {
     try {
@@ -482,8 +689,13 @@ function DocPanel({ overlay = false }) {
       setDoc(data.doc);
       setDocId(id);
       setTitle(data.doc.title || data.doc.docTitle || '');
+      if (data.doc.format === 'sheet') {
+        adoptSheetContent(data.doc.content || '');
+        if (!silent) show('success', data.doc.needsRefresh ? '表格尚未载入远端内容，请点「从飞书加载」' : `已打开电子表格（${data.doc.versions.length} 个版本）`);
+        return;
+      }
       adoptContent(data.doc.content || '');
-      if (!silent) show('success', data.doc.needsRefresh ? '文档尚未载入远端内容，请点「从飞书刷新」' : `已打开文档（${data.doc.versions.length} 个版本）`);
+      if (!silent) show('success', data.doc.needsRefresh ? '文档尚未载入远端内容，请点「从飞书加载」' : `已打开文档（${data.doc.versions.length} 个版本）`);
     } catch (error) {
       show('error', `打开文档失败: ${error.message}`);
     }
@@ -509,13 +721,35 @@ function DocPanel({ overlay = false }) {
     localOpsRef.current += 1;
     try {
       const data = await api('/doc/refresh', { method: 'POST', body: { id: docId } });
-      setDoc(data.doc);
-      setTitle(data.doc.title || data.doc.docTitle || '');
-      adoptContent(data.doc.content || '');
-      show('success', `已从飞书刷新（rev ${data.doc.remote?.revisionId ?? '?'}）`);
+      const dv = data.doc;
+      setDoc(dv);
+      setTitle(dv.title || dv.docTitle || '');
+      if (dv.format === 'sheet') {
+        adoptSheetContent(dv.content || '');
+        show('success', `已从飞书加载电子表格（rev ${dv.remote?.revisionId ?? '?'}）`);
+      } else {
+        adoptContent(dv.content || '');
+        show('success', `已从飞书加载（rev ${dv.remote?.revisionId ?? '?'}）`);
+      }
     } catch (error) {
-      show('error', `刷新失败: ${error.message}`);
+      show('error', `从飞书加载失败: ${error.message}`);
     } finally { localOpsRef.current -= 1; setBusy(false); }
+  };
+
+  // Shared "从飞书加载" entry: docx asks before discarding unsaved edits;
+  // sheet asks before overwriting an unsynced CSV-mirror draft.
+  const loadFromFeishu = () => {
+    if (!docId) { show('error', '请先打开一篇文档'); return; }
+    if (doc?.format === 'sheet') {
+      if (doc.sheetDirty) {
+        pendingRef.current = () => refreshDoc();
+        setDialog({ kind: 'sheet-refresh' });
+        return;
+      }
+      refreshDoc();
+      return;
+    }
+    guardNavigation(() => refreshDoc(), { label: '从飞书加载' });
   };
 
   // Manual reload from the workbench top bar (visible in edit/split/render):
@@ -571,6 +805,22 @@ function DocPanel({ overlay = false }) {
 
   const syncToFeishu = async () => {
     if (!docId) { show('error', '请先打开一篇文档'); return; }
+    if (doc?.format === 'sheet') {
+      // Spreadsheet sync is a manual cell-level diff done on the server; no whole-doc overwrite prompt.
+      setBusy(true);
+      localOpsRef.current += 1;
+      try {
+        const data = await api('/doc/sync', { method: 'POST', body: { id: docId, confirmOverwrite: true } });
+        setDoc(data.doc);
+        const n = data.sync?.changedCells ?? 0;
+        show('success', n > 0
+          ? `已同步到飞书：写入 ${n} 个单元格（rev ${data.sync?.revisionId ?? '?'}）`
+          : `表格内容与飞书一致，无需写入（rev ${data.sync?.revisionId ?? '?'}）`);
+      } catch (error) {
+        show('error', error.code === 'REVISION_CONFLICT' ? `同步冲突：${error.message}` : `同步失败: ${error.message}`);
+      } finally { localOpsRef.current -= 1; setBusy(false); }
+      return;
+    }
     if (!confirmSync) {
       setConfirmSync(true);
       show('warning', '整篇覆盖会重置图片、评论等未以 DocxXML 展示的内容。再次点击「确认同步」继续。');
@@ -640,6 +890,24 @@ function DocPanel({ overlay = false }) {
     finally { setBusy(false); }
   };
 
+  const defaultNewParentId = () => {
+    const curId = docIdRef.current;
+    if (!curId) return '';
+    const cur = nodes.find((n) => n.id === curId);
+    return cur?.parentId || '';
+  };
+
+  const importFeishuDocs = async ({ parentId, items }) => {
+    const data = await api('/feishu/import', { method: 'POST', body: { parentId: parentId || null, items } });
+    await loadLibrary();
+    const results = data?.results || [];
+    const okCount = results.filter((r) => r.ok && !r.skipped).length;
+    const skipped = results.filter((r) => r.skipped).length;
+    const failed = results.filter((r) => !r.ok).length;
+    show(failed ? 'warning' : 'success', `已加入 ${okCount} 篇（已拉取正文）${skipped ? `，跳过 ${skipped} 篇（已在目录）` : ''}${failed ? `，失败 ${failed} 篇` : ''}`);
+    return data;
+  };
+
   const moveNode = async (id, parentId) => {
     try { await api('/library/node/update', { method: 'POST', body: { id, parentId } }); show('success', '已移动节点'); }
     catch (error) { show('error', `移动失败: ${error.message}`); }
@@ -703,11 +971,48 @@ function DocPanel({ overlay = false }) {
     if (quoteRef.current) quoteRef.current.style.display = 'none';
   };
 
+  const insertQuoteWithFeedback = async (quoted, okLabel) => {
+    const res = await insertQuoteIntoComposer(quoted);
+    show(res.ok ? 'success' : 'error', res.ok
+      ? (res.method === 'insertQuote' ? `已引用${okLabel}到 DSH 输入框（原生只读引用）`
+        : res.method === 'clipboard' ? `已复制${okLabel}结构化引用到剪贴板`
+          : `已引用${okLabel}到 DSH 输入框（兼容文本格式）`)
+      : '引用失败：未找到对话输入框，且剪贴板不可用');
+  };
+
+  // Quote a selected cell range of a spreadsheet as a Markdown table.
+  const quoteSheetSelection = async (payload) => {
+    const p = payload || sheetSel;
+    if (!p || !doc) return;
+    const markdown = sheetRangeToMarkdown(p.sheetTitle, p.range, p.rows);
+    if (!markdown.trim()) { show('error', '所选区域为空，无法引用'); return; }
+    const baseTitle = title || doc.title || doc.docTitle || '飞书表格';
+    const quoted = buildQuotePayload({
+      title: `${baseTitle} · ${p.sheetTitle}!${p.range}`,
+      sourceId: doc.token || docId || '',
+      mirrorPath: doc.mirrorPath || '',
+      markdown,
+    });
+    await insertQuoteWithFeedback(quoted, `所选区域（${p.sheetTitle}!${p.range}）`);
+  };
+
   // Quote the whole document via the @ mention source (structured Markdown).
   const quoteWholeDoc = async (docId) => {
     try {
       const data = await api(`/doc?id=${encodeURIComponent(docId)}`);
       const dv = data.doc || {};
+      if (dv.format === 'sheet') {
+        const markdown = sheetSnapshotToMarkdown(dv.content || '');
+        if (!markdown.trim()) { show('error', '该表格内容为空，无法引用'); return; }
+        const quoted = buildQuotePayload({
+          title: dv.title || dv.docTitle || '飞书表格',
+          sourceId: dv.token || docId,
+          mirrorPath: dv.mirrorPath || '',
+          markdown,
+        });
+        await insertQuoteWithFeedback(quoted, '整张表格');
+        return;
+      }
       const parsed = parseDocx(dv.content || '');
       const markdown = docJsonToMarkdown(parsed.doc);
       if (!markdown.trim()) { show('error', '该文档内容为空，无法引用'); return; }
@@ -855,7 +1160,7 @@ function DocPanel({ overlay = false }) {
             <span className="lde-tree-actions">
               <button className="lde-ico" onClick={() => setDialog({ kind: isFolder ? 'rename' : 'edit-doc', node: n })}>改</button>
               <button className="lde-ico" onClick={() => setDialog({ kind: 'delete', node: n })}>删</button>
-              {!isFolder && <button className="lde-ico" onClick={() => loadDoc(n.id, true)} title="从飞书刷新">↻</button>}
+              {!isFolder && <button className="lde-ico" onClick={() => loadDoc(n.id, true)} title="重载本地草稿（含模型 / 镜像改动）">↻</button>}
             </span>
           </div>
           {isFolder && !isCollapsed && tree(n.id, depth + 1)}
@@ -863,16 +1168,19 @@ function DocPanel({ overlay = false }) {
       );
     });
 
-  const rawCount = doc ? countRawBlocks(parseDocx(doc.content || '').doc) : 0;
+  const rawCount = doc && doc.format !== 'sheet' ? countRawBlocks(parseDocx(doc.content || '').doc) : 0;
 
   const versionsTab = (
     <div className="lde-ver-list">
       {doc && <div className="lde-meta" style={{ marginBottom: 6 }}>
         <div><strong>飞书 rev</strong> {doc.remote?.revisionId ?? '未同步'}</div>
-        <div><strong>同步状态</strong> {dirty ? '有未保存修改' : (doc.remote?.lastSyncedAt ? `已同步 ${fmtTime(doc.remote.lastSyncedAt)}` : '未同步')}</div>
-        {doc.mirrorPath && <div><strong>镜像文件</strong> <span style={{ wordBreak: 'break-all', fontFamily: 'var(--dsw-alias-font-mono, monospace)', fontSize: 11 }}>{doc.mirrorPath}</span></div>}
+        <div><strong>{doc.format === 'sheet' ? '表格状态' : '同步状态'}</strong> {doc.format === 'sheet'
+          ? (doc.sheetDirty ? '有未同步的本地草稿（来自 CSV 镜像）' : (doc.remote?.lastSyncedAt ? `已同步 ${fmtTime(doc.remote.lastSyncedAt)}` : '未同步'))
+          : (dirty ? '有未保存修改' : (doc.remote?.lastSyncedAt ? `已同步 ${fmtTime(doc.remote.lastSyncedAt)}` : '未同步'))}</div>
+        {doc.format === 'sheet' && <div><strong>类型</strong> 电子表格（只读预览，编辑 CSV 镜像后自动刷新预览并生成草稿版本）</div>}
+        {doc.mirrorPath && <div><strong>{doc.format === 'sheet' ? 'CSV 镜像目录' : '镜像文件'}</strong> <span style={{ wordBreak: 'break-all', fontFamily: 'var(--dsw-alias-font-mono, monospace)', fontSize: 11 }}>{doc.mirrorPath}</span></div>}
         {rawCount > 0 && <div><strong>保留原始块</strong> {rawCount} 个（同步时原样保留）</div>}
-        <div className="lde-side-actions"><button className="lde-btn sm" onClick={refreshDoc} disabled={busy}>从飞书刷新</button></div>
+        <div className="lde-side-actions"><button className="lde-btn sm" onClick={loadFromFeishu} disabled={busy}>从飞书加载</button></div>
       </div>}
       {(doc?.versions || []).slice().reverse().map((v) => (
         <div key={v.id} className={`lde-ver${v.id === doc.activeVersionId ? ' current' : ''}`}>
@@ -904,8 +1212,7 @@ function DocPanel({ overlay = false }) {
         <>
           <div className="lde-tree-head">
             <button className="lde-btn sm" onClick={() => setDialog({ kind: 'new-folder' })}>＋目录</button>
-            <button className="lde-btn sm" onClick={() => setDialog({ kind: 'new-doc' })}>＋文档</button>
-            <button className="lde-btn sm" onClick={() => setDialog({ kind: 'new-feishu-doc' })}>＋飞书文档</button>
+            <button className="lde-btn sm" onClick={() => setDialog({ kind: 'new-doc', parentId: defaultNewParentId() })}>＋文档</button>
           </div>
           <div
             className="lde-tree-list"
@@ -919,7 +1226,7 @@ function DocPanel({ overlay = false }) {
             }}
           >
             {nodes.length === 0 ? (
-              <div className="lde-tree-empty">还没有文档。点「＋目录」建目录，「＋文档」粘贴链接，或「＋飞书文档」直接创建。</div>
+              <div className="lde-tree-empty">还没有文档。点「＋目录」建目录；点「＋文档」可从飞书选择已有文档、粘贴链接或新建飞书文档。</div>
             ) : tree(null, 0)}
           </div>
           <div className="lde-tree-foot lde-mirror-foot">
@@ -1042,8 +1349,20 @@ function DocPanel({ overlay = false }) {
     </div>
   );
 
+  const isSheet = !!(doc && doc.format === 'sheet');
   const workspace = doc ? (
-    view === 'edit' ? <div className="lde-workspace">{editorPane}</div>
+    isSheet ? (
+      <div className="lde-workspace">
+        <SheetPreview
+          content={doc.content || ''}
+          docKey={doc.id}
+          mirrorPath={doc.mirrorPath || ''}
+          rev={contentRev}
+          onQuoteSelection={quoteSheetSelection}
+          onSelectionChange={handleSheetSelection}
+        />
+      </div>
+    ) : view === 'edit' ? <div className="lde-workspace">{editorPane}</div>
       : view === 'split' ? <div className="lde-workspace">{editorPane}<PreviewPane editor={editorRef.current} title={title} rev={contentRev} bordered /></div>
         : <div className="lde-workspace"><PreviewPane editor={editorRef.current} title={title} rev={contentRev} /></div>
   ) : (
@@ -1056,13 +1375,29 @@ function DocPanel({ overlay = false }) {
 
   const actionBar = doc ? (
     <div className="lde-actionbar">
-      <button className="lde-btn" onClick={() => quoteWholeDoc(docId)} disabled={busy} title="把整篇文档以结构化 Markdown 引用到 DSH 对话">引用整篇</button>
-      <button className="lde-btn primary" onClick={saveDraft} disabled={busy}>保存草稿</button>
-      <button className={`lde-btn${confirmSync ? ' danger' : ''}`} onClick={syncToFeishu} disabled={busy}>{confirmSync ? '确认同步到飞书' : '同步到飞书'}</button>
-      <span className="lde-status" style={{ color: status.type === 'error' ? 'var(--lde-danger)' : status.type === 'warning' ? 'var(--lde-warning)' : status.type === 'success' ? 'var(--lde-success)' : undefined }}>
-        {status.text || (dirty ? '● 有未保存修改' : '已同步')}
-      </span>
-      {dirty && <span className="lde-dirty on">未保存</span>}
+      <button className="lde-btn" onClick={() => quoteWholeDoc(docId)} disabled={busy} title={isSheet ? '把整张表格以 Markdown 表格引用到 DSH 对话' : '把整篇文档以结构化 Markdown 引用到 DSH 对话'}>引用整篇</button>
+      {isSheet ? (
+        <>
+          <button className="lde-btn" onClick={() => quoteSheetSelection(sheetSel)} disabled={busy || !sheetSel} title="把选中的单元格区域以 Markdown 表格引用到 DSH 对话">
+            {sheetSel ? `引用所选 ${sheetSel.rows.length}×${(sheetSel.rows[0] || []).length}` : '引用所选'}
+          </button>
+          <button className="lde-btn" onClick={loadFromFeishu} disabled={busy} title="从飞书拉取表格最新内容到本地（覆盖本地草稿前会确认，旧草稿保留在版本里）">从飞书加载</button>
+          <button className="lde-btn" onClick={syncToFeishu} disabled={busy} title="只把本地草稿相对上次加载/同步改动的单元格写回飞书">同步到飞书</button>
+          <span className="lde-status" style={{ color: status.type === 'error' ? 'var(--lde-danger)' : status.type === 'warning' ? 'var(--lde-warning)' : status.type === 'success' ? 'var(--lde-success)' : undefined }}>
+            {status.text || (doc.sheetDirty ? '● 有未同步的本地草稿' : '已同步')}
+          </span>
+        </>
+      ) : (
+        <>
+          <button className="lde-btn primary" onClick={saveDraft} disabled={busy}>保存草稿</button>
+          <button className="lde-btn" onClick={loadFromFeishu} disabled={busy} title="从飞书拉取最新正文到本地（有未保存修改时会先确认，旧草稿保留在版本里）">从飞书加载</button>
+          <button className={`lde-btn${confirmSync ? ' danger' : ''}`} onClick={syncToFeishu} disabled={busy}>{confirmSync ? '确认同步到飞书' : '同步到飞书'}</button>
+          <span className="lde-status" style={{ color: status.type === 'error' ? 'var(--lde-danger)' : status.type === 'warning' ? 'var(--lde-warning)' : status.type === 'success' ? 'var(--lde-success)' : undefined }}>
+            {status.text || (dirty ? '● 有未保存修改' : '已同步')}
+          </span>
+          {dirty && <span className="lde-dirty on">未保存</span>}
+        </>
+      )}
     </div>
   ) : null;
 
@@ -1074,18 +1409,19 @@ function DocPanel({ overlay = false }) {
         <div className="lde-main">
           <div className="lde-topbar">
             {drawerCollapsed && <button className="lde-btn sm ghost" onClick={() => setDrawerCollapsed(false)} title="展开文档管理">☰</button>}
-            <input className="lde-title-input" value={title} placeholder="文档标题" onChange={(e) => { setTitle(e.target.value); setDirty(true); }} disabled={!doc} />
+            <input className="lde-title-input" value={title} placeholder="文档标题" onChange={(e) => { setTitle(e.target.value); if (!isSheet) setDirty(true); }} disabled={!doc || isSheet} />
             {doc && <button
               className="lde-btn sm ghost lde-reload-btn"
               onClick={() => guardNavigation(() => { reloadCurrentDoc(); }, { label: '刷新当前文档' })}
               disabled={busy || !docId}
               title="重新载入当前文档的最新草稿（含模型/镜像改动）"
             >↻ 刷新</button>}
-            {doc && <div className="lde-seg">
+            {doc && !isSheet && <div className="lde-seg">
               <button className={view === 'edit' ? 'on' : ''} onClick={() => setView('edit')}>编辑</button>
               <button className={view === 'split' ? 'on' : ''} onClick={() => setView('split')}>分屏</button>
               <button className={view === 'render' ? 'on' : ''} onClick={() => setView('render')}>渲染</button>
             </div>}
+            {doc && isSheet && <span className="lde-sheet-badge">只读预览</span>}
             {overlay && <button className="lde-btn sm ghost" onClick={() => guardNavigation(() => setOverlayOpen(false), { label: '关闭工作台' })} title="关闭工作台，返回对话">✕ 关闭</button>}
           </div>
           {workspace}
@@ -1101,6 +1437,7 @@ function DocPanel({ overlay = false }) {
         }}
         onCreate={createNode} onDelete={deleteNode} onRename={renameNode}
         onUpdate={updateNode} onCreateFeishu={createFeishuDoc}
+        onImport={importFeishuDocs}
         onSaveSettings={saveSettings}
         onModelLoad={() => {
           const pending = modelPendingRef.current;
@@ -1155,7 +1492,824 @@ function DocPanel({ overlay = false }) {
           setDirty(false); dirtyRef.current = false;
           if (action) action();
         }}
+        onSheetRefreshConfirm={() => {
+          const action = pendingRef.current; pendingRef.current = null; setDialog(null);
+          if (action) action();
+        }}
       />}
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Feishu doc picker: pick existing docs from search / drive / wiki    */
+/* ------------------------------------------------------------------ */
+
+function selKey(item) {
+  return item?.token || item?.url || item?.key || '';
+}
+
+function PickerError({ error, onAuth }) {
+  if (!error) return null;
+  const code = error?.code || '';
+  const isAuth = code === 'AUTH_REQUIRED' || code === 'SCOPE_REQUIRED';
+  return (
+    <div className="lde-picker-err">
+      {isAuth ? (
+        <>
+          <div style={{ fontWeight: 500 }}>{code === 'AUTH_REQUIRED' ? '需要先登录飞书用户身份' : '飞书应用缺少所需权限'}</div>
+          <div style={{ marginTop: 4 }}>{error.message}</div>
+          <div style={{ marginTop: 4 }}>可点下方「登录 / 授权飞书」在本机发起授权（scope 需包含 <code>search:docs:read</code>、<code>drive:drive:readonly</code>、<code>space:document:retrieve</code>、<code>wiki:space:retrieve</code>、<code>wiki:node:retrieve</code>）；也可在终端执行 <code>lark-cli auth login --domain docs,drive,wiki</code>。</div>
+          {error.hint ? <div style={{ marginTop: 4 }}>提示：{error.hint}</div> : null}
+          {onAuth && <div style={{ marginTop: 8 }}><button className="lde-btn primary" onClick={onAuth}>登录 / 授权飞书</button></div>}
+        </>
+      ) : <div>{error?.message || String(error)}</div>}
+    </div>
+  );
+}
+
+function PickRow({ item, inLibrary, selected, onToggle, onEnter, enterLabel }) {
+  const disabled = !!inLibrary || !item.selectable;
+  const toggle = () => { if (!disabled) onToggle(item); };
+  return (
+    <div
+      className={`lde-pick-row${selected ? ' on' : ''}${disabled ? ' disabled' : ''}`}
+      role="checkbox"
+      aria-checked={!!selected}
+      aria-disabled={disabled}
+      tabIndex={0}
+      onClick={toggle}
+      onKeyDown={(e) => { if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); toggle(); } }}
+    >
+      <span className="lde-pick-check" aria-hidden="true">
+        {selected && <svg width="9" height="9" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="2"><path d="M2 6.5L5 9L10 3.5" /></svg>}
+      </span>
+      <div className="lde-pick-main">
+        <div className="lde-pick-title" title={item.title}>{item.title}</div>
+        <div className="lde-pick-meta">
+          {[kindLabel(item.kind), item.owner, item.updatedAt ? `编辑于 ${fmtRelative(item.updatedAt)}` : ''].filter(Boolean).join(' · ')}
+        </div>
+      </div>
+      {onEnter && item.expandable && !disabled && (
+        <button className="lde-btn sm" onClick={(e) => { e.stopPropagation(); onEnter(item); }}>{enterLabel || '子文档 ›'}</button>
+      )}
+      {inLibrary
+        ? <span className="lde-pick-badge">已在目录</span>
+        : (!item.selectable ? <span className="lde-pick-badge">{item.reason || '暂不支持编辑'}</span> : null)}
+    </div>
+  );
+}
+
+function SearchPane({ isInLibrary, selected, onToggle, onAuth }) {
+  const [q, setQ] = React.useState('');
+  const [scope, setScope] = React.useState('all');
+  const [items, setItems] = React.useState([]);
+  const [busy, setBusy] = React.useState(false);
+  const [err, setErr] = React.useState(null);
+  const [hasMore, setHasMore] = React.useState(false);
+  const [pageToken, setPageToken] = React.useState('');
+  const [searched, setSearched] = React.useState(false);
+  const [notice, setNotice] = React.useState('');
+  const seqRef = React.useRef(0);
+  const itemsRef = React.useRef([]);
+  const lastQueryRef = React.useRef({ q: '', scope: 'all' });
+  itemsRef.current = items;
+
+  const run = async (append = false, scopeOverride = '', tokenOverride = '') => {
+    const activeScope = append ? lastQueryRef.current.scope : (scopeOverride || scope);
+    const activeQ = append ? lastQueryRef.current.q : q.trim();
+    if (!append) lastQueryRef.current = { q: activeQ, scope: activeScope };
+    const seq = ++seqRef.current;
+    setBusy(true);
+    setErr(null);
+    if (!append) { setItems([]); setHasMore(false); setPageToken(''); }
+    try {
+      const params = new URLSearchParams({ q: activeQ, scope: activeScope });
+      const token = append ? (tokenOverride || pageToken) : '';
+      if (token) params.set('pageToken', token);
+      const data = await api(`/feishu/search?${params.toString()}`);
+      if (seq !== seqRef.current) return;
+      setItems(append ? [...itemsRef.current, ...(data.items || [])] : (data.items || []));
+      setHasMore(!!data.hasMore);
+      setPageToken(data.pageToken || '');
+    } catch (error) {
+      if (seq !== seqRef.current) return;
+      if (!append) { setItems([]); setHasMore(false); setPageToken(''); }
+      setErr(error);
+    } finally {
+      if (seq === seqRef.current) { setBusy(false); setSearched(true); }
+    }
+  };
+
+  const startSearch = (append = false, scopeOverride = '') => {
+    const activeScope = scopeOverride || scope;
+    if (!append && activeScope === 'all' && !q.trim()) {
+      seqRef.current += 1;
+      setBusy(false);
+      setErr(null);
+      setItems([]);
+      setHasMore(false);
+      setPageToken('');
+      setSearched(true);
+      setNotice('请输入标题关键词再搜索；也可以直接点「我创建的」或「最近编辑」列出文档。');
+      return;
+    }
+    setNotice('');
+    run(append, scopeOverride);
+  };
+
+  const pickScope = (value) => {
+    setScope(value);
+    startSearch(false, value);
+  };
+
+  const scopes = [['all', '全部'], ['created', '我创建的'], ['recent', '最近编辑']];
+
+  return (
+    <div>
+      <div className="lde-picker-search-row">
+        <input
+          className="lde-input"
+          value={q}
+          maxLength={30}
+          placeholder="输入标题关键词，如「产品需求」（最多 30 字）"
+          onChange={(e) => setQ(e.target.value)}
+          onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); startSearch(); } }}
+        />
+        <button className="lde-btn primary" onClick={() => startSearch()} disabled={busy}>{busy ? '搜索中…' : '搜索'}</button>
+      </div>
+      <div className="lde-picker-chips">
+        {scopes.map(([value, label]) => (
+          <button key={value} className={`lde-chip${scope === value ? ' on' : ''}`} onClick={() => pickScope(value)}>{label}</button>
+        ))}
+        {searched && !busy && !err && !notice && <span className="lde-picker-tip" style={{ marginLeft: 'auto' }}>找到 {items.length}{hasMore ? '+' : ''} 篇</span>}
+      </div>
+      {err && <PickerError error={err} onAuth={onAuth} />}
+      <div className="lde-pick-list">
+        {busy && !items.length ? (
+          <div className="lde-picker-msg">正在搜索飞书文档…</div>
+        ) : notice ? (
+          <div className="lde-picker-msg">{notice}</div>
+        ) : !searched ? (
+          <div className="lde-picker-msg">输入关键词后按回车搜索；也可以直接点「最近编辑」或「我创建的」列出文档。</div>
+        ) : (!items.length && !err ? (
+          <div className="lde-picker-msg">没有找到匹配的文档，换个关键词或筛选条件试试。</div>
+        ) : items.map((item) => (
+          <PickRow
+            key={item.key}
+            item={item}
+            inLibrary={isInLibrary(item)}
+            selected={!!selected[selKey(item)]}
+            onToggle={onToggle}
+          />
+        )))}
+        {hasMore && !busy && items.length > 0 && (
+          <div style={{ textAlign: 'center', padding: '6px 0' }}>
+            <button className="lde-btn sm" onClick={() => startSearch(true)}>加载更多</button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+const DRIVE_ROOT_NODE = { id: 'drive:root', type: 'drive-root', label: '云空间', parentId: null };
+const WIKI_ROOT_NODE = { id: 'wiki:root', type: 'wiki-root', label: '知识库', parentId: null };
+
+function makeSpacesTarget() {
+  const t = { source: 'spaces', title: '知识库' };
+  t.trail = [{ label: '知识库', target: t }];
+  return t;
+}
+function makeDriveTarget(folderToken, title, parentTrail) {
+  const t = { source: 'drive', folderToken: folderToken || '', title };
+  t.trail = [...(parentTrail || []), { label: title, target: t }];
+  return t;
+}
+function makeWikiTarget(spaceId, parentToken, title, parentTrail) {
+  const t = { source: 'wiki', spaceId, parentToken: parentToken || '', title };
+  t.trail = [...(parentTrail || []), { label: title, target: t }];
+  return t;
+}
+function browseTargetKey(t) {
+  if (!t) return '';
+  if (t.source === 'spaces') return 'spaces';
+  if (t.source === 'drive') return `drive:${t.folderToken || ''}`;
+  if (t.source === 'wiki') return `wiki:${t.spaceId}:${t.parentToken || ''}`;
+  return '';
+}
+
+async function fetchBrowsePage(target, pageToken) {
+  const params = new URLSearchParams({ source: target.source });
+  if (target.source === 'drive' && target.folderToken) params.set('folderToken', target.folderToken);
+  if (target.source === 'wiki') {
+    params.set('spaceId', target.spaceId);
+    if (target.parentToken) params.set('parentToken', target.parentToken);
+  }
+  if (pageToken) params.set('pageToken', pageToken);
+  return api(`/feishu/browse?${params.toString()}`);
+}
+
+function BrowsePane({ isInLibrary, selected, onToggle, onAuth }) {
+  const [pane, setPane] = React.useState({ current: null, trail: [], items: [], loading: false, err: null, hasMore: false, pageToken: '' });
+  const [expanded, setExpanded] = React.useState({ 'drive:root': true, 'wiki:root': true });
+  const [treeChildren, setTreeChildren] = React.useState({});
+  const [treeLoading, setTreeLoading] = React.useState({});
+  const [treeErr, setTreeErr] = React.useState({});
+  const paneSeqRef = React.useRef(0);
+  const nodeIndexRef = React.useRef(null);
+  if (!nodeIndexRef.current) {
+    nodeIndexRef.current = { 'drive:root': DRIVE_ROOT_NODE, 'wiki:root': WIKI_ROOT_NODE };
+  }
+
+  const loadTarget = async (target, { append = false, pageToken = '' } = {}) => {
+    if (!target) return;
+    const seq = ++paneSeqRef.current;
+    setPane((prev) => (append && prev.current && browseTargetKey(prev.current) === browseTargetKey(target)
+      ? { ...prev, loading: true, err: null }
+      : { current: target, trail: target.trail || [], items: [], loading: true, err: null, hasMore: false, pageToken: '' }));
+    try {
+      const data = await fetchBrowsePage(target, append ? pageToken : '');
+      if (seq !== paneSeqRef.current) return;
+      setPane((prev) => ({
+        current: target,
+        trail: target.trail || [],
+        items: append ? [...prev.items, ...(data.items || [])] : (data.items || []),
+        loading: false,
+        err: null,
+        hasMore: !!data.hasMore,
+        pageToken: data.pageToken || '',
+      }));
+    } catch (error) {
+      if (seq !== paneSeqRef.current) return;
+      setPane((prev) => ({ ...prev, loading: false, err: error }));
+    }
+  };
+
+  const loadTreeChildren = async (node) => {
+    if (!node) return;
+    setTreeLoading((s) => ({ ...s, [node.id]: true }));
+    setTreeErr((s) => {
+      if (!s[node.id]) return s;
+      const next = { ...s };
+      delete next[node.id];
+      return next;
+    });
+    try {
+      let children = [];
+      if (node.type === 'drive-root' || node.type === 'drive-folder') {
+        const data = await fetchBrowsePage({ source: 'drive', folderToken: node.type === 'drive-folder' ? node.token : '' }, '');
+        children = (data.items || [])
+          .filter((it) => it.kind === 'folder' && it.expandable && it.token)
+          .map((it) => {
+            const child = { id: `drive:${it.token}`, type: 'drive-folder', label: it.title, token: it.token, parentId: node.id };
+            nodeIndexRef.current[child.id] = child;
+            return child;
+          });
+      } else if (node.type === 'wiki-root') {
+        const data = await fetchBrowsePage({ source: 'spaces' }, '');
+        children = (data.items || [])
+          .filter((sp) => sp.spaceId)
+          .map((sp) => {
+            const child = { id: `wiki-space:${sp.spaceId}`, type: 'wiki-space', label: sp.title, spaceId: sp.spaceId, parentId: node.id };
+            nodeIndexRef.current[child.id] = child;
+            return child;
+          });
+      } else if (node.type === 'wiki-space' || node.type === 'wiki-node') {
+        const spaceId = node.spaceId;
+        const parentToken = node.type === 'wiki-node' ? node.token : '';
+        const data = await fetchBrowsePage({ source: 'wiki', spaceId, parentToken }, '');
+        children = (data.items || [])
+          .filter((it) => it.expandable && it.token)
+          .map((it) => {
+            const child = { id: `wiki:${spaceId}:${it.token}`, type: 'wiki-node', label: it.title, token: it.token, spaceId, parentId: node.id };
+            nodeIndexRef.current[child.id] = child;
+            return child;
+          });
+      }
+      setTreeChildren((s) => ({ ...s, [node.id]: children }));
+    } catch (error) {
+      setTreeErr((s) => ({ ...s, [node.id]: error }));
+    } finally {
+      setTreeLoading((s) => ({ ...s, [node.id]: false }));
+    }
+  };
+
+  const targetForTreeNode = (node) => {
+    if (!node) return null;
+    if (node.type === 'drive-root') return makeDriveTarget('', '云空间', []);
+    if (node.type === 'wiki-root') return makeSpacesTarget();
+    if (node.type === 'drive-folder') {
+      const parent = nodeIndexRef.current[node.parentId];
+      const parentTarget = parent ? targetForTreeNode(parent) : makeDriveTarget('', '云空间', []);
+      return makeDriveTarget(node.token, node.label, parentTarget?.trail || []);
+    }
+    if (node.type === 'wiki-space') {
+      return makeWikiTarget(node.spaceId, '', node.label, makeSpacesTarget().trail);
+    }
+    if (node.type === 'wiki-node') {
+      const parent = nodeIndexRef.current[node.parentId];
+      let parentTrail;
+      if (parent?.type === 'wiki-space') parentTrail = makeWikiTarget(parent.spaceId, '', parent.label, makeSpacesTarget().trail).trail;
+      else if (parent?.type === 'wiki-node') parentTrail = targetForTreeNode(parent).trail;
+      else parentTrail = makeWikiTarget(node.spaceId, '', '知识库', makeSpacesTarget().trail).trail;
+      return makeWikiTarget(node.spaceId, node.token, node.label, parentTrail);
+    }
+    return null;
+  };
+
+  const selectTreeNode = (node) => {
+    const target = targetForTreeNode(node);
+    if (target) loadTarget(target);
+    if (!expanded[node.id]) {
+      setExpanded((e) => ({ ...e, [node.id]: true }));
+      if (!treeChildren[node.id] && !treeLoading[node.id]) loadTreeChildren(node);
+    }
+  };
+
+  const toggleTreeNode = (node) => {
+    const nextOpen = !expanded[node.id];
+    setExpanded((e) => ({ ...e, [node.id]: nextOpen }));
+    if (nextOpen && !treeChildren[node.id] && !treeLoading[node.id]) loadTreeChildren(node);
+  };
+
+  React.useEffect(() => {
+    loadTreeChildren(DRIVE_ROOT_NODE);
+    loadTreeChildren(WIKI_ROOT_NODE);
+    loadTarget(makeDriveTarget('', '云空间', []));
+  }, []);
+
+  const openSpace = (sp) => {
+    const baseTrail = pane.trail && pane.trail.length ? pane.trail : makeSpacesTarget().trail;
+    loadTarget(makeWikiTarget(sp.spaceId, '', sp.title, baseTrail));
+  };
+  const enterDriveFolder = (item) => {
+    loadTarget(makeDriveTarget(item.token, item.title, pane.trail || []));
+  };
+  const enterWikiChildren = (item) => {
+    const spaceId = item.spaceId || pane.current?.spaceId || '';
+    if (!spaceId) return;
+    loadTarget(makeWikiTarget(spaceId, item.token, item.title, pane.trail || []));
+  };
+
+  const renderTree = (node, depth) => {
+    const isOpen = !!expanded[node.id];
+    const kids = treeChildren[node.id];
+    const loading = !!treeLoading[node.id];
+    const err = treeErr[node.id];
+    const active = !!pane.current && browseTargetKey(pane.current) === browseTargetKey(targetForTreeNode(node));
+    return (
+      <React.Fragment key={node.id}>
+        <div className={`lde-browse-tree-row${active ? ' on' : ''}`} style={{ paddingLeft: 4 + depth * 12 }} onClick={() => selectTreeNode(node)} title={node.label}>
+          <span className="lde-browse-caret" onClick={(e) => { e.stopPropagation(); toggleTreeNode(node); }}>
+            <CaretIcon open={isOpen} />
+          </span>
+          <span className="lde-browse-tree-icon">
+            {node.type === 'wiki-root' || node.type === 'wiki-space' || node.type === 'wiki-node' ? <WikiIcon /> : <FolderIcon open={isOpen} />}
+          </span>
+          <span className="lde-browse-name">{node.label}</span>
+        </div>
+        {isOpen && (
+          loading ? <div className="lde-browse-tree-note" style={{ paddingLeft: 24 + depth * 12 }}>加载中…</div>
+            : err ? <div className="lde-browse-tree-note err" style={{ paddingLeft: 24 + depth * 12 }} title={String(err?.message || err)}>加载失败</div>
+              : (kids && kids.length
+                ? kids.map((child) => renderTree(child, depth + 1))
+                : <div className="lde-browse-tree-note" style={{ paddingLeft: 24 + depth * 12 }}>（空）</div>)
+        )}
+      </React.Fragment>
+    );
+  };
+
+  const isSpacesPane = pane.current?.source === 'spaces';
+
+  return (
+    <div className="lde-browse">
+      <div className="lde-browse-tree">
+        {renderTree(DRIVE_ROOT_NODE, 0)}
+        {renderTree(WIKI_ROOT_NODE, 0)}
+      </div>
+      <div className="lde-browse-main">
+        <div className="lde-browse-head">
+          {(pane.trail || []).length === 0 && <span className="lde-browse-crumb on">浏览</span>}
+          {(pane.trail || []).map((crumb, index) => (
+            <React.Fragment key={`${crumb.label}-${index}`}>
+              {index > 0 && <span className="lde-browse-sep">›</span>}
+              <button
+                className={`lde-browse-crumb${index === pane.trail.length - 1 ? ' on' : ''}`}
+                onClick={() => { if (index !== pane.trail.length - 1 && crumb.target) loadTarget(crumb.target); }}
+                title={crumb.label}
+              >{crumb.label}</button>
+            </React.Fragment>
+          ))}
+        </div>
+        <div className="lde-browse-list">
+          {pane.loading && !pane.items.length ? (
+            <div className="lde-picker-msg">正在加载…</div>
+          ) : pane.err ? (
+            <PickerError error={pane.err} onAuth={onAuth} />
+          ) : !pane.items.length ? (
+            <div className="lde-picker-msg">{isSpacesPane ? '没有可访问的知识库空间。' : '这里还没有内容。'}</div>
+          ) : isSpacesPane ? (
+            pane.items.map((sp) => (
+              <div
+                key={sp.key}
+                className="lde-pick-row"
+                role="button"
+                tabIndex={0}
+                onClick={() => openSpace(sp)}
+                onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openSpace(sp); } }}
+              >
+                <span className="lde-browse-tree-icon"><FolderIcon open={false} /></span>
+                <div className="lde-pick-main">
+                  <div className="lde-pick-title">{sp.title}</div>
+                  <div className="lde-pick-meta">{sp.personal ? '个人知识库' : (sp.description || '知识库空间')}</div>
+                </div>
+                <span className="lde-browse-enter">›</span>
+              </div>
+            ))
+          ) : (
+            pane.items.map((item) => {
+              if (item.kind === 'folder') {
+                const enter = () => (item.source === 'wiki' ? enterWikiChildren(item) : enterDriveFolder(item));
+                return (
+                  <div
+                    key={item.key}
+                    className="lde-pick-row"
+                    role="button"
+                    tabIndex={0}
+                    onClick={enter}
+                    onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); enter(); } }}
+                  >
+                    <span className="lde-browse-tree-icon"><FolderIcon open={false} /></span>
+                    <div className="lde-pick-main">
+                      <div className="lde-pick-title" title={item.title}>{item.title}</div>
+                      <div className="lde-pick-meta">{[kindLabel(item.kind), item.updatedAt ? `更新于 ${fmtRelative(item.updatedAt)}` : ''].filter(Boolean).join(' · ')}</div>
+                    </div>
+                    <span className="lde-browse-enter">›</span>
+                  </div>
+                );
+              }
+              const canEnter = item.source === 'wiki' && item.expandable;
+              return (
+                <PickRow
+                  key={item.key}
+                  item={item}
+                  inLibrary={isInLibrary(item)}
+                  selected={!!selected[selKey(item)]}
+                  onToggle={onToggle}
+                  onEnter={canEnter ? enterWikiChildren : null}
+                  enterLabel="子文档 ›"
+                />
+              );
+            })
+          )}
+          {pane.loading && pane.items.length > 0 && <div className="lde-picker-msg" style={{ padding: '6px 0' }}>加载中…</div>}
+          {pane.hasMore && !pane.loading && pane.current && (
+            <div style={{ textAlign: 'center', padding: '6px 0' }}>
+              <button className="lde-btn sm" onClick={() => loadTarget(pane.current, { append: true, pageToken: pane.pageToken })}>加载更多</button>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function FeishuPicker({ isInLibrary, selected, onToggle, onAuth }) {
+  const [mode, setMode] = React.useState('search');
+  const [browseUsed, setBrowseUsed] = React.useState(false);
+  const switchMode = (next) => {
+    if (next === 'browse') setBrowseUsed(true);
+    setMode(next);
+  };
+  return (
+    <div>
+      <div className="lde-picker-mode">
+        <div className="lde-seg">
+          <button className={mode === 'search' ? 'on' : ''} onClick={() => switchMode('search')}>搜索</button>
+          <button className={mode === 'browse' ? 'on' : ''} onClick={() => switchMode('browse')}>浏览</button>
+        </div>
+        <span className="lde-picker-tip">{mode === 'search' ? '按关键词搜文档 / 知识库 / 表格' : '浏览我的云空间与知识库'}</span>
+      </div>
+      <div style={{ display: mode === 'search' ? 'block' : 'none' }}>
+        <SearchPane isInLibrary={isInLibrary} selected={selected} onToggle={onToggle} onAuth={onAuth} />
+      </div>
+      {browseUsed && (
+        <div style={{ display: mode === 'browse' ? 'block' : 'none' }}>
+          <BrowsePane isInLibrary={isInLibrary} selected={selected} onToggle={onToggle} onAuth={onAuth} />
+        </div>
+      )}
+    </div>
+  );
+}
+
+function AuthDialog({ onClose, onAuthorized }) {
+  const [phase, setPhase] = React.useState('loading'); // loading | ready | completing | error
+  const [info, setInfo] = React.useState(null);
+  const [err, setErr] = React.useState(null);
+  const [copied, setCopied] = React.useState(false);
+  const seqRef = React.useRef(0);
+
+  const begin = async () => {
+    const seq = ++seqRef.current;
+    setPhase('loading');
+    setErr(null);
+    setInfo(null);
+    setCopied(false);
+    try {
+      const data = await api('/auth/login/start', { method: 'POST', body: { domains: 'docs,drive,wiki,sheets' } });
+      if (seq !== seqRef.current) return;
+      setInfo(data);
+      setPhase('ready');
+    } catch (error) {
+      if (seq !== seqRef.current) return;
+      setErr(error);
+      setPhase('error');
+    }
+  };
+
+  React.useEffect(() => {
+    begin();
+    return () => { seqRef.current += 1; };
+  }, []);
+
+  const copyUrl = async () => {
+    if (!info?.verificationUrl) return;
+    try {
+      await navigator.clipboard.writeText(info.verificationUrl);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    } catch { /* clipboard may be unavailable */ }
+  };
+
+  const complete = async () => {
+    if (!info || phase === 'completing') return;
+    setPhase('completing');
+    setErr(null);
+    try {
+      const data = await api('/auth/login/complete', { method: 'POST', body: { deviceCode: info.deviceCode } });
+      onAuthorized(data);
+    } catch (error) {
+      setErr(error);
+      setPhase('ready');
+    }
+  };
+
+  const closeOnBackdrop = (e) => {
+    if (e.target === e.currentTarget && phase !== 'completing') onClose();
+  };
+
+  return (
+    <div className="lde-overlay" onMouseDown={closeOnBackdrop}>
+      <div className="lde-dialog lde-auth-dialog" role="dialog" aria-label="飞书登录授权">
+        <div className="lde-dialog-head">
+          <h3>飞书登录 / 授权</h3>
+          <button className="lde-ico" onClick={onClose} disabled={phase === 'completing'} aria-label="关闭">×</button>
+        </div>
+        <div className="lde-note" style={{ marginBottom: 8 }}>
+          由本机 <b>lark-cli</b> 通过飞书官方 OAuth 设备授权完成登录，插件不保存 token。本次申请的权限范围：docs、drive、wiki、sheets（读写云文档与电子表格、搜索云文档、浏览云空间与知识库）。
+        </div>
+        {phase === 'loading' && <div className="lde-picker-msg">正在通过 lark-cli 生成飞书授权链接…</div>}
+        {phase === 'error' && (
+          <>
+            <PickerError error={err} onAuth={null} />
+            <div className="lde-dialog-actions">
+              <button className="lde-btn" onClick={onClose}>关闭</button>
+              <button className="lde-btn primary" onClick={begin}>重试</button>
+            </div>
+          </>
+        )}
+        {info && phase !== 'error' && (
+          <>
+            <div className="lde-auth-step">1. 在浏览器打开下方飞书授权链接，并确认授权：</div>
+            <div className="lde-auth-link-box">
+              <a className="lde-auth-link" href={info.verificationUrl} target="_blank" rel="noreferrer">{info.verificationUrl}</a>
+              <button className="lde-btn sm" onClick={copyUrl}>{copied ? '已复制' : '复制链接'}</button>
+            </div>
+            <div className="lde-auth-actions-row">
+              <a className="lde-btn primary" href={info.verificationUrl} target="_blank" rel="noreferrer">浏览器打开授权页</a>
+              <button className="lde-btn" onClick={begin} disabled={phase === 'completing'}>重新生成链接</button>
+              <span className="lde-picker-tip">链接约 {Math.max(1, Math.round((Number(info.expiresIn) || 600) / 60))} 分钟内有效</span>
+            </div>
+            <div className="lde-auth-step" style={{ marginTop: 12 }}>2. 确认授权后回到这里，点下方按钮完成登录：</div>
+            {err && <PickerError error={err} onAuth={null} />}
+            <div className="lde-dialog-actions">
+              <button className="lde-btn" onClick={onClose} disabled={phase === 'completing'}>取消</button>
+              <button className="lde-btn primary" onClick={complete} disabled={phase === 'completing'}>
+                {phase === 'completing' ? '正在确认授权…' : '我已完成授权'}
+              </button>
+            </div>
+            <div className="lde-note" style={{ marginTop: 6 }}>登录成功后会自动重试当前的选择操作。若提示未确认，请在浏览器确认后再点一次；链接过期请点「重新生成链接」。</div>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function ImportSummary({ result, onClose }) {
+  const results = result?.results || [];
+  const added = results.filter((r) => r.ok && !r.skipped);
+  const skipped = results.filter((r) => r.skipped);
+  const failed = results.filter((r) => !r.ok);
+  const keptNodes = failed.filter((r) => r.created).length;
+  return (
+    <div className="lde-import-summary">
+      <div className="lde-import-stats">
+        <span className="lde-stat ok">成功加入 {added.length} 篇</span>
+        {added.length > 0 && <span className="lde-stat">已拉取正文 {results.filter((r) => r.ok && r.fetched).length} 篇</span>}
+        {skipped.length > 0 && <span className="lde-stat skip">跳过 {skipped.length} 篇</span>}
+        {failed.length > 0 && <span className="lde-stat fail">失败 {failed.length} 篇</span>}
+      </div>
+      <div className="lde-pick-list" style={{ maxHeight: 220 }}>
+        {results.map((r, index) => (
+          <div key={`${r.nodeId || r.url || 'item'}-${index}`} className="lde-import-line">
+            <span className={`lde-dot${r.ok && !r.skipped ? ' ok' : r.skipped ? ' skip' : ' fail'}`} />
+            <span className="lde-pick-title" title={r.title}>{r.title || '未命名文档'}</span>
+            <span className="lde-pick-badge">
+              {r.skipped ? '已在目录' : r.ok ? (r.fetched ? '已加入并拉取正文' : '已加入') : `失败：${r.error?.message || r.error?.code || '未知错误'}`}
+            </span>
+          </div>
+        ))}
+      </div>
+      {keptNodes > 0 && <div className="lde-note" style={{ marginTop: 8 }}>失败的条目中已登记链接的文档保留在目录里，稍后打开该文档点底部「从飞书加载」即可拉取正文。</div>}
+      <div className="lde-dialog-actions">
+        <button className="lde-btn primary" onClick={onClose}>完成</button>
+      </div>
+    </div>
+  );
+}
+
+function AddDocDialog({ initialTab = 'select', defaultParentId = '', nodes = [], onClose, onCreate, onCreateFeishu, onImport }) {
+  const folderList = (nodes || [])
+    .filter((n) => n.type === 'folder')
+    .slice()
+    .sort((a, b) => String(a.title || '').localeCompare(String(b.title || '')));
+  const [tab, setTab] = React.useState(initialTab === 'create' || initialTab === 'link' ? initialTab : 'select');
+  const [parentId, setParentId] = React.useState(defaultParentId || '');
+  const [title, setTitle] = React.useState('');
+  const [url, setUrl] = React.useState('');
+  const [selected, setSelected] = React.useState({});
+  const [importing, setImporting] = React.useState(false);
+  const [importErr, setImportErr] = React.useState(null);
+  const [importResult, setImportResult] = React.useState(null);
+  const [authOpen, setAuthOpen] = React.useState(false);
+  const [pickerKey, setPickerKey] = React.useState(0);
+
+  const existingTokens = React.useMemo(() => {
+    const tokens = new Set();
+    for (const n of nodes || []) {
+      if (n.type !== 'doc') continue;
+      if (n.token) tokens.add(n.token);
+      if (n.url) tokens.add(n.url);
+    }
+    return tokens;
+  }, [nodes]);
+
+  const isInLibrary = (item) => !!item.inLibrary
+    || (!!item.token && existingTokens.has(item.token))
+    || (!!item.url && existingTokens.has(item.url));
+
+  const toggleItem = (item) => {
+    const key = selKey(item);
+    if (!key) return;
+    setSelected((prev) => {
+      const next = { ...prev };
+      if (next[key]) delete next[key];
+      else next[key] = { key, title: item.title, url: item.url, token: item.token, kind: item.kind };
+      return next;
+    });
+  };
+
+  const selectedList = Object.values(selected);
+  const selectedCount = selectedList.length;
+
+  const changeTab = (next) => {
+    setTab(next);
+    setImportResult(null);
+    setImportErr(null);
+  };
+
+  const submitImport = async () => {
+    if (!selectedCount || importing) return;
+    setImporting(true);
+    setImportErr(null);
+    try {
+      const data = await onImport({
+        parentId: parentId || null,
+        items: selectedList.map((it) => ({ title: it.title, url: it.url, token: it.token, kind: it.kind })),
+      });
+      setImportResult(data || { results: [] });
+    } catch (error) {
+      setImportErr(error);
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  const linkValid = !!url.trim();
+
+  const folderSelect = (
+    <div className="lde-field">
+      <label>所属目录</label>
+      <select className="lde-input" value={parentId} onChange={(e) => setParentId(e.target.value)}>
+        <option value="">（根目录）</option>
+        {folderList.map((f) => <option key={f.id} value={f.id}>{f.title}</option>)}
+      </select>
+    </div>
+  );
+
+  return (
+    <div className="lde-overlay" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+      <div className={`lde-dialog${tab === 'select' && !importResult ? ' wide' : ''}`} role="dialog" aria-label="添加飞书文档">
+        <div className="lde-dialog-head">
+          <h3>添加飞书文档</h3>
+          <button className="lde-ico" onClick={onClose} aria-label="关闭">×</button>
+        </div>
+        <div className="lde-tabs" role="tablist">
+          <button role="tab" aria-selected={tab === 'select'} className={`lde-tab${tab === 'select' ? ' on' : ''}`} onClick={() => changeTab('select')}>从飞书选择</button>
+          <button role="tab" aria-selected={tab === 'link'} className={`lde-tab${tab === 'link' ? ' on' : ''}`} onClick={() => changeTab('link')}>粘贴链接</button>
+          <button role="tab" aria-selected={tab === 'create'} className={`lde-tab${tab === 'create' ? ' on' : ''}`} onClick={() => changeTab('create')}>新建飞书文档</button>
+        </div>
+
+        {tab === 'select' && (importResult ? (
+          <ImportSummary result={importResult} onClose={onClose} />
+        ) : (
+          <>
+            <FeishuPicker key={pickerKey} isInLibrary={isInLibrary} selected={selected} onToggle={toggleItem} onAuth={() => setAuthOpen(true)} />
+            {importErr && <PickerError error={importErr} onAuth={() => setAuthOpen(true)} />}
+            <div className="lde-picker-foot">
+              <span className="lde-picker-count">已选 <b>{selectedCount}</b> 篇 · 加入目录</span>
+              <select
+                className="lde-input lde-select-inline"
+                value={parentId}
+                onChange={(e) => setParentId(e.target.value)}
+                aria-label="目标目录"
+              >
+                <option value="">（根目录）</option>
+                {folderList.map((f) => <option key={f.id} value={f.id}>{f.title}</option>)}
+              </select>
+              <span style={{ flex: 1 }} />
+              <button className="lde-btn" onClick={onClose}>取消</button>
+              <button className="lde-btn primary" onClick={submitImport} disabled={!selectedCount || importing}>
+                {importing ? '正在加入并拉取正文…' : `加入并拉取正文${selectedCount ? `（${selectedCount}）` : ''}`}
+              </button>
+            </div>
+          </>
+        ))}
+
+        {tab === 'link' && (
+          <>
+            <div className="lde-field">
+              <label>文档标题（可选）</label>
+              <input className="lde-input" value={title} onChange={(e) => setTitle(e.target.value)} placeholder="默认取飞书标题" />
+            </div>
+            <div className="lde-field">
+              <label>飞书文档链接（docx://… 或 https://…/docx/… 或 https://…/wiki/…）</label>
+              <input className="lde-input" value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://my.feishu.cn/docx/…" />
+            </div>
+            {folderSelect}
+            <div className="lde-dialog-actions">
+              <button className="lde-btn" onClick={onClose}>取消</button>
+              <button
+                className="lde-btn primary"
+                disabled={!linkValid}
+                onClick={() => { onCreate('doc', title || '未命名文档', url, parentId || null); onClose(); }}
+              >确定</button>
+            </div>
+          </>
+        )}
+
+        {tab === 'create' && (
+          <>
+            <div className="lde-field">
+              <label>文档标题（可选）</label>
+              <input className="lde-input" value={title} onChange={(e) => setTitle(e.target.value)} placeholder="未命名文档" />
+            </div>
+            {folderSelect}
+            <div className="lde-note">将通过 lark-cli 在飞书创建一个空白云文档，并把链接加入本地目录。需当前身份有创建权限。</div>
+            <div className="lde-dialog-actions">
+              <button className="lde-btn" onClick={onClose}>取消</button>
+              <button
+                className="lde-btn primary"
+                onClick={() => { onCreateFeishu(title || '未命名文档', parentId || null); onClose(); }}
+              >创建</button>
+            </div>
+          </>
+        )}
+      </div>
+      {authOpen && (
+        <AuthDialog
+          onClose={() => setAuthOpen(false)}
+          onAuthorized={() => {
+            setAuthOpen(false);
+            setImportErr(null);
+            setSelected({});
+            setImportResult(null);
+            setPickerKey((k) => k + 1);
+          }}
+        />
+      )}
     </div>
   );
 }
@@ -1164,7 +2318,7 @@ function DocPanel({ overlay = false }) {
 /* Dialog                                                              */
 /* ------------------------------------------------------------------ */
 
-function Dialog({ dialog, nodes, onClose, onCreate, onDelete, onRename, onUpdate, onCreateFeishu, onSaveSettings, onTableSubmit, onUnsavedSave, onUnsavedDiscard, onModelLoad, onModelKeep }) {
+function Dialog({ dialog, nodes, onClose, onCreate, onDelete, onRename, onUpdate, onCreateFeishu, onImport, onSaveSettings, onTableSubmit, onUnsavedSave, onUnsavedDiscard, onSheetRefreshConfirm, onModelLoad, onModelKeep }) {
   const initial = dialog.node || {};
   const [title, setTitle] = React.useState(initial.title || '');
   const [url, setUrl] = React.useState(initial.url || '');
@@ -1176,6 +2330,20 @@ function Dialog({ dialog, nodes, onClose, onCreate, onDelete, onRename, onUpdate
   const [mirrorRoot, setMirrorRoot] = React.useState(dialog.mirrorRoot || '');
   const folders = (nodes || []).filter((n) => n.type === 'folder');
 
+  if (dialog.kind === 'new-doc' || dialog.kind === 'new-feishu-doc') {
+    return (
+      <AddDocDialog
+        initialTab={dialog.kind === 'new-feishu-doc' ? 'create' : (dialog.tab || 'select')}
+        defaultParentId={dialog.parentId || ''}
+        nodes={nodes}
+        onClose={onClose}
+        onCreate={onCreate}
+        onCreateFeishu={onCreateFeishu}
+        onImport={onImport}
+      />
+    );
+  }
+
   if (dialog.kind === 'unsaved') {
     return (
       <div className="lde-overlay">
@@ -1186,6 +2354,21 @@ function Dialog({ dialog, nodes, onClose, onCreate, onDelete, onRename, onUpdate
             <button className="lde-btn" onClick={onClose}>取消</button>
             <button className="lde-btn" onClick={onUnsavedDiscard}>放弃修改并继续</button>
             <button className="lde-btn primary" onClick={onUnsavedSave}>保存草稿并继续</button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (dialog.kind === 'sheet-refresh') {
+    return (
+      <div className="lde-overlay">
+        <div className="lde-dialog">
+          <h3>本地有未同步的表格改动</h3>
+          <div className="lde-dialog-msg">CSV 镜像改动已生成本地草稿，但还没有同步到飞书。从飞书加载会覆盖当前本地草稿（旧草稿仍保留在「版本」页，可随时切回）。</div>
+          <div className="lde-dialog-actions">
+            <button className="lde-btn" onClick={onClose}>取消</button>
+            <button className="lde-btn primary" onClick={onSheetRefreshConfirm}>放弃本地草稿并从飞书加载</button>
           </div>
         </div>
       </div>

@@ -18,7 +18,9 @@ test('parseDocRef accepts docx/wiki urls, docx:// and bare tokens', () => {
   assert.equal(parseDocRef('AbCdEfGh123456').kind, 'docx');
   assert.throws(() => parseDocRef(''), (e) => e instanceof CodedError && e.code === 'INVALID_URL');
   assert.throws(() => parseDocRef('not a url at all'), (e) => e instanceof CodedError && e.code === 'INVALID_URL');
-  assert.throws(() => parseDocRef('https://abc.feishu.cn/sheets/ShtToken123456'), (e) => e.code === 'UNSUPPORTED_LINK');
+  assert.equal(parseDocRef('https://abc.feishu.cn/sheets/ShtToken123456').kind, 'sheet');
+  assert.equal(parseDocRef('https://abc.feishu.cn/sheets/ShtToken123456').token, 'ShtToken123456');
+  assert.throws(() => parseDocRef('https://abc.feishu.cn/base/BaseToken123456'), (e) => e.code === 'UNSUPPORTED_LINK');
 });
 
 test('library tree CRUD and cascade delete', () => {
